@@ -737,3 +737,31 @@ values (`ACTIONS_RUNNER_HOOK_JOB_*`, `SWEEP_WORK_DIR`, `GIT_CONFIG_GLOBAL`,
 (`REG_MULTI_SZ`) under `HKLM\SYSTEM\CurrentControlSet\Services\<service>`,
 which the Service Control Manager merges into the process it launches. Values
 that are identical on every instance stay in machine scope, where they were.
+
+### Watchdog
+
+The provisioner registers a scheduled task, `GitHub runner watchdog`. It runs
+as SYSTEM at boot and every 5 minutes. When it finds an `actions.runner.*`
+service that is set to start automatically but is stopped, it resyncs the
+clock with `w32tm /resync` and starts the service. It logs each action to
+`C:\actions-runner\watchdog.log`.
+
+**Why it exists.** The VM pauses when the host sleeps. After the host wakes,
+the guest clock is behind for some time, even with Parallels time
+synchronization on. A runner that reconnects in that time gets its OAuth token
+refused as expired:
+
+```
+The token expired on 12/01/2026 08:58:41. Current server time is 12/01/2026 09:24:28.
+WRITE ERROR: Failed to create a session. The runner registration has been
+deleted from the server, please re-configure.
+```
+
+The registration is not deleted: the org still lists the runner, offline. The
+listener exits with code 1 and its service stays stopped. Re-provisioning is
+not necessary. A resync and a service start are sufficient, and that is what
+the watchdog does.
+
+**To keep a runner stopped**, set its service start type to Manual or
+Disabled. The watchdog starts only automatic services. It does nothing while
+`provision.ps1` runs, so it cannot start a service that is being reconfigured.
