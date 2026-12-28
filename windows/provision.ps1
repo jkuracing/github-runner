@@ -130,6 +130,12 @@ param(
   [int]    $Instance       = 0,
   [string] $PythonVersion  = '3.12',
   [switch] $SkipToolchain,
+  # Size limit of each instance's compile cache (sccache). One cache per
+  # instance, so the machine needs this much times -Instances.
+  [ValidatePattern('^\d+[KMGT]$')]
+  [string] $SccacheSize    = '10G',
+  # Run the builds without sccache. Removes it from the service environment.
+  [switch] $NoSccache,
   # Skip the registration step and stop after the toolchain. config.cmd prompts
   # for the service account password on an interactive console, so a session
   # without a real stdin (a remote `prlctl exec`, a scripted deploy) cannot
@@ -242,6 +248,14 @@ $JobCompletedHook = @'
   the threshold and is only swept once it finishes.
 #>
 $ErrorActionPreference = 'Continue'
+
+# The compile cache. Prints this job's counters, then stops the server cleanly;
+# the runner would otherwise kill it with the job's other leftover processes.
+# The next job starts a new server, and the cache stays on disk.
+if ($env:RUSTC_WRAPPER -like '*sccache.exe' -and (Test-Path $env:RUSTC_WRAPPER)) {
+  & $env:RUSTC_WRAPPER --show-stats 2>&1 | ForEach-Object { Write-Host "sccache: $_" }
+  & $env:RUSTC_WRAPPER --stop-server 2>&1 | Out-Null
+}
 
 # Written the long way rather than with `??`: the runner may invoke this hook
 # with Windows PowerShell 5.1, which has no null-coalescing operator and would
@@ -645,6 +659,31 @@ function Get-InstanceCargoHome {
   if ($Index -le 1) { $null } else { Join-Path (Get-InstanceDataRoot $Index) '.cargo' }
 }
 
+# --------------------------------------------------------------------------
+# Compile cache (sccache)
+#
+# Each instance has its own cache folder and its own server port. One server
+# for all instances would belong to whichever job started it, and the runner
+# kills it when that job ends, possibly in the middle of another instance's
+# build. Two servers must not share one folder. Sharing would gain little:
+# the instances build in different paths, and the paths are part of the key.
+#
+# The ports start above sccache's default, 4226, so that a server a person
+# starts by hand is not picked up by a runner job.
+# --------------------------------------------------------------------------
+
+# Keep in step with SCCACHE_VERSION in the Dockerfile. The hashes are those of
+# the release's .zip.sha256 files.
+$SccacheVersion = '0.17.0'
+$SccacheSha256  = @{
+  'x86_64'  = 'e94cfc5b58cbe439302f586c1d1bd7980c2cd371d47bdf385ade657411e6f3ac'
+  'aarch64' = '82994d1bc92ccc0556f7e6e0ad6cbd08a41a1e84b461fcae628ac2afc8c372bf'
+}
+$SccacheDirInstall = 'C:\Program Files\sccache'
+$SccacheExe        = "$SccacheDirInstall\sccache.exe"
+
+function Get-SccachePort { param([int] $Index) 4230 + $Index }
+
 # The instances this run will act on.
 $instanceList = if ($Instance -ge 1) { @($Instance) } else { 1..$Instances }
 
@@ -714,6 +753,11 @@ foreach ($i in $instanceList) {
   }
   $legacy = if (Test-LegacyInstall $i) { '  (legacy install in data root: moved)' } else { '' }
   Info "  #$i  name=$(Get-InstanceName $i)  root=$(Get-InstanceRoot $i)  data=$(Get-InstanceDataRoot $i)  CARGO_HOME=$ch$legacy"
+  if ($NoSccache) {
+    Info "      sccache: off"
+  } else {
+    Info "      sccache: $SccacheVersion  dir=$(Join-Path (Get-InstanceDataRoot $i) 'sccache')  size=$SccacheSize  port=$(Get-SccachePort $i)"
+  }
 }
 
 if ($DryRun) {
@@ -1000,6 +1044,39 @@ if (-not $SkipToolchain) {
   $wv = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue
   if (-not $wv) { Warn 'WebView2 runtime not detected. The GUI will not launch; install it if this machine runs GUI jobs.' }
 }
+
+# --------------------------------------------------------------------------
+# sccache
+#
+# Outside the toolchain block: a run with -SkipToolchain must also end with a
+# working sccache, because it points the services at it. Every failure here
+# stops the run.
+# --------------------------------------------------------------------------
+
+function Test-SccacheVersion {
+  if (-not (Test-Path $SccacheExe)) { return $false }
+  (& $SccacheExe --version | Out-String).Trim() -eq "sccache $SccacheVersion"
+}
+
+if (-not $NoSccache -and -not (Test-SccacheVersion)) {
+  $sccacheArch = if ($isArm) { 'aarch64' } else { 'x86_64' }
+  $sccachePkg  = "sccache-v$SccacheVersion-$sccacheArch-pc-windows-msvc"
+  $zip = Join-Path $tempDir "$sccachePkg.zip"
+  Get-File "https://github.com/mozilla/sccache/releases/download/v$SccacheVersion/$sccachePkg.zip" $zip
+  $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
+  if ($hash -ne $SccacheSha256[$sccacheArch]) {
+    Remove-Item -Force -LiteralPath $zip
+    Fail "$sccachePkg.zip has SHA-256 $hash, expected $($SccacheSha256[$sccacheArch])."
+  }
+  $staging = Join-Path $tempDir 'sccache-extract'
+  Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
+  Expand-Archive -LiteralPath $zip -DestinationPath $staging -Force
+  New-Item -ItemType Directory -Force -Path $SccacheDirInstall | Out-Null
+  Copy-Item -Force -LiteralPath (Join-Path $staging "$sccachePkg\sccache.exe") -Destination $SccacheExe
+  if (-not (Test-SccacheVersion)) { Fail "$SccacheExe does not report version $SccacheVersion after the install." }
+  Info "Installed sccache $SccacheVersion at $SccacheExe"
+}
+
 # --------------------------------------------------------------------------
 # Registration token
 #
@@ -1102,6 +1179,16 @@ function Set-InstanceServiceEnvironment {
   # Instance 1 keeps the service account's default CARGO_HOME; see
   # Get-InstanceCargoHome for why it is not moved.
   if ($CargoHome) { $instEnv['CARGO_HOME'] = $CargoHome }
+  # Set-ServiceEnvironment replaces the whole value, so -NoSccache removes
+  # these again.
+  if (-not $NoSccache) {
+    $instEnv['RUSTC_WRAPPER']       = $SccacheExe
+    $instEnv['SCCACHE_DIR']         = (Join-Path $Root 'sccache')
+    $instEnv['SCCACHE_CACHE_SIZE']  = $SccacheSize
+    $instEnv['SCCACHE_SERVER_PORT'] = "$(Get-SccachePort $Index)"
+    # Compile without the cache if the server stops answering.
+    $instEnv['SCCACHE_IGNORE_SERVER_IO_ERROR'] = '1'
+  }
 
   Info "Setting the service environment for $ServiceName"
   Set-ServiceEnvironment -ServiceName $ServiceName -Variables $instEnv
