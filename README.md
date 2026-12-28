@@ -738,6 +738,85 @@ values (`ACTIONS_RUNNER_HOOK_JOB_*`, `SWEEP_WORK_DIR`, `GIT_CONFIG_GLOBAL`,
 which the Service Control Manager merges into the process it launches. Values
 that are identical on every instance stay in machine scope, where they were.
 
+### Compile cache
+
+Every runner service builds Rust through [sccache](https://github.com/mozilla/sccache).
+`provision.ps1` installs the version that the Linux image uses, checks its
+SHA-256, and sets `RUSTC_WRAPPER` and the `SCCACHE_*` variables in each
+service's environment. No workflow needs a change.
+
+| Instance | Cache folder | Server port |
+|---|---|---|
+| 1 | `C:\actions-runner\sccache` | 4231 |
+| 2 | `C:\actions-runner-2\sccache` | 4232 |
+
+Each instance has its own cache and server. A shared server belongs to the job
+that starts it, and the runner kills it when that job ends. Two servers must
+not share one folder. The instances build in different paths, so they would
+get few hits from each other.
+
+**Disk.** Each cache holds up to 10 GB (`-SccacheSize`). This is in addition to
+the 8 GB budget of each `_work` folder: 18 GB for each instance, 36 GB for two,
+plus the toolchain. A build in progress can use more.
+
+sccache does not cache linking, so test executables and binaries are linked
+again each time. The cache does not make `target/` smaller.
+
+#### Add it to a provisioned machine
+
+Do this when no job runs: the script restarts the services. In an elevated
+PowerShell, read the current setup:
+
+```powershell
+Get-CimInstance Win32_Service -Filter "Name LIKE 'actions.runner.%'" | Format-List Name, StartName, PathName
+```
+
+```powershell
+[Environment]::GetEnvironmentVariable('CARGO_BUILD_JOBS', 'Machine')
+```
+
+Get the new script, then run it. `-ServiceAccount` is `StartName` from above,
+`-BuildJobs` is the value from above, and `-Instances` is the number of
+services. This example is for two instances named `actions-runner-06` and
+`actions-runner-06-2`:
+
+```powershell
+Invoke-WebRequest 'https://raw.githubusercontent.com/jkuracing/github-runner/main/windows/provision.ps1' -OutFile provision.ps1 -UseBasicParsing
+```
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\provision.ps1 -ServiceAccount '.\ci' -Name 'actions-runner-06' -Instances 2 -BuildJobs 4 -SkipToolchain -SkipRegistration
+```
+
+This keeps the registration and asks for no password. Add `-DryRun` to see the
+values first. The output must show `service env RUSTC_WRAPPER=...` once for
+each service. If it shows `registration skipped` for an instance, the script
+did not find that service: check `-Name`, and `-RunnerRoot` and `-DataRoot`
+against `PathName`. The closing text about finishing the registration does not
+apply here.
+
+#### Check that it works
+
+The log of each job's `Complete runner` step shows the counters of that job,
+on lines that start with `sccache:`. `Cache hits` rises from the second build
+of the same code.
+
+On the machine, set the folder and port of one instance before you ask, or you
+start a second server with the default folder:
+
+```powershell
+$env:SCCACHE_DIR = 'C:\actions-runner\sccache'; $env:SCCACHE_SERVER_PORT = '4231'
+& 'C:\Program Files\sccache\sccache.exe' --show-stats
+& 'C:\Program Files\sccache\sccache.exe' --stop-server
+```
+
+Do this only when the instance is idle.
+
+#### Turn it off
+
+Run the same `provision.ps1` command with `-NoSccache`. Then delete the cache
+folders if you want the disk space back.
+
 ### Watchdog
 
 The provisioner registers a scheduled task, `GitHub runner watchdog`. It runs
